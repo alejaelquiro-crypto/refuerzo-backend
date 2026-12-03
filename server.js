@@ -1,0 +1,282 @@
+import express from 'express';
+import pg from 'pg';
+import jwt from 'jsonwebtoken';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const SECRET = process.env.JWT_SECRET;
+if (!SECRET) throw new Error('Falta JWT_SECRET en .env');
+
+const app = express();
+app.set('trust proxy', true); // detrás de Render/otros proxies: así req.protocol es https
+app.use(express.json({ limit: '2mb' }));
+
+// ---------- utilidades ----------
+const hashPin = (pin, salt = crypto.randomBytes(16).toString('hex')) =>
+  `${salt}:${crypto.scryptSync(pin, salt, 32).toString('hex')}`;
+const checkPin = (pin, stored) => {
+  const [salt, h] = stored.split(':');
+  return crypto.timingSafeEqual(Buffer.from(h, 'hex'), crypto.scryptSync(pin, salt, 32));
+};
+const sign = (u) => jwt.sign({ id: u.id, role: u.role }, SECRET, { expiresIn: '180d' });
+const auth = (req, res, next) => {
+  try {
+    req.user = jwt.verify((req.headers.authorization || '').replace('Bearer ', ''), SECRET);
+    next();
+  } catch {
+    res.status(401).json({ error: 'Sesión inválida, vuelve a ingresar' });
+  }
+};
+const wrap = (fn) => (req, res) =>
+  fn(req, res).catch((e) => {
+    console.error(e);
+    res.status(500).json({ error: 'Error del servidor', detail: process.env.NODE_ENV === 'production' ? undefined : e.message });
+  });
+
+// ---------- autenticación ----------
+app.post('/auth/register', wrap(async (req, res) => {
+  const { name, pin, role } = req.body;
+  if (!name?.trim() || !/^\d{4}$/.test(pin || '')) return res.status(400).json({ error: 'Nombre y PIN de 4 dígitos obligatorios' });
+  if (role !== 'docente') return res.status(400).json({ error: 'Solo los docentes crean su propia cuenta. Los estudiantes entran con el QR de su docente.' });
+  const user = { id: crypto.randomUUID(), name: name.trim(), role };
+  try {
+    await pool.query('insert into users(id,name,role,pin_hash) values($1,$2,$3,$4)', [user.id, user.name, role, hashPin(pin)]);
+  } catch (e) {
+    if (e.code === '23505') return res.status(409).json({ error: 'Ese nombre ya está en uso, agrega tu apellido' });
+    throw e;
+  }
+  res.json({ user, token: sign(user) });
+}));
+
+const fails = new Map(); // límite simple de intentos (PIN de solo 4 dígitos)
+app.post('/auth/login', wrap(async (req, res) => {
+  const { name, pin } = req.body;
+  const key = (name || '').trim().toLowerCase();
+  const f = fails.get(key);
+  if (f && f.n >= 5 && Date.now() - f.t < 10 * 60 * 1000) return res.status(429).json({ error: 'Demasiados intentos. Espera 10 minutos.' });
+  const r = await pool.query('select id,name,role,pin_hash from users where lower(name)=$1 and role<>\'estudiante\'', [key]);
+  if (!r.rowCount || !checkPin(String(pin || ''), r.rows[0].pin_hash)) {
+    fails.set(key, { n: (f?.n || 0) + 1, t: Date.now() });
+    return res.status(401).json({ error: 'Nombre o PIN incorrecto' });
+  }
+  fails.delete(key);
+  const { id, name: n, role } = r.rows[0];
+  const user = { id, name: n, role };
+  res.json({ user, token: sign(user) });
+}));
+
+// ---------- estudiantes creados por el docente + activación por QR ----------
+const ALPHA = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const newCode = () => Array.from(crypto.randomBytes(10), (b) => ALPHA[b % ALPHA.length]).join('');
+
+app.post('/courses/students', auth, wrap(async (req, res) => {
+  if (req.user.role !== 'docente') return res.status(403).json({ error: 'Solo el docente puede crear estudiantes' });
+  const { course_id, name } = req.body;
+  if (!name?.trim()) return res.status(400).json({ error: 'Escribe el nombre del estudiante' });
+  const own = await pool.query('select 1 from courses where id=$1 and teacher_id=$2 and deleted=0', [course_id, req.user.id]);
+  if (!own.rowCount) return res.status(404).json({ error: 'Curso no encontrado en el servidor. Sincroniza primero.' });
+  const id = crypto.randomUUID(), code = newCode();
+  const cx = await pool.connect(); // todo o nada: si algo falla no quedan estudiantes sin QR
+  try {
+    await cx.query('begin');
+    await cx.query("insert into users(id,name,role,pin_hash) values($1,$2,'estudiante','qr')", [id, name.trim()]);
+    await cx.query('insert into enrollments(course_id,student_id) values($1,$2)', [course_id, id]);
+    await cx.query('insert into activations(code,user_id) values($1,$2)', [code, id]);
+    await cx.query('commit');
+  } catch (e) {
+    await cx.query('rollback');
+    throw e;
+  } finally {
+    cx.release();
+  }
+  res.json({ student: { id, name: name.trim() }, code });
+}));
+
+// QR nuevo (pérdida de celular, QR extraviado): invalida los códigos sin usar
+app.post('/courses/students/:id/code', auth, wrap(async (req, res) => {
+  const own = await pool.query(
+    'select 1 from enrollments e join courses c on c.id=e.course_id where e.student_id=$1 and c.teacher_id=$2',
+    [req.params.id, req.user.id]);
+  if (!own.rowCount) return res.status(404).json({ error: 'Estudiante no encontrado en tu curso' });
+  const code = newCode();
+  await pool.query('delete from activations where user_id=$1 and used_at is null', [req.params.id]);
+  await pool.query('insert into activations(code,user_id) values($1,$2)', [code, req.params.id]);
+  res.json({ code });
+}));
+
+// Eliminar un estudiante: borra su cuenta, su acceso y sus resultados (todo o nada)
+app.delete('/courses/students/:id', auth, wrap(async (req, res) => {
+  if (req.user.role !== 'docente') return res.status(403).json({ error: 'Solo el docente puede eliminar estudiantes' });
+  const own = await pool.query(
+    'select 1 from enrollments e join courses c on c.id=e.course_id where e.student_id=$1 and c.teacher_id=$2',
+    [req.params.id, req.user.id]);
+  if (!own.rowCount) return res.status(404).json({ error: 'Estudiante no encontrado en tu curso' });
+  const cx = await pool.connect();
+  try {
+    await cx.query('begin');
+    await cx.query('delete from practices where student_id=$1', [req.params.id]);
+    await cx.query('delete from activations where user_id=$1', [req.params.id]);
+    await cx.query('delete from enrollments where student_id=$1', [req.params.id]);
+    await cx.query("delete from users where id=$1 and role='estudiante'", [req.params.id]);
+    await cx.query('commit');
+  } catch (e) {
+    await cx.query('rollback');
+    throw e;
+  } finally {
+    cx.release();
+  }
+  res.json({ ok: true });
+}));
+
+// El estudiante escanea su QR: el código sirve una sola vez y vence a los 30 días
+app.post('/auth/activate', wrap(async (req, res) => {
+  const code = String(req.body.code || '').trim().toUpperCase();
+  const r = await pool.query(
+    "update activations set used_at=now() where code=$1 and used_at is null and created_at > now() - interval '30 days' returning user_id",
+    [code]);
+  if (!r.rowCount) return res.status(404).json({ error: 'Este QR ya fue usado, venció o no es válido. Pide uno nuevo a tu docente.' });
+  const user = (await pool.query('select id,name,role from users where id=$1', [r.rows[0].user_id])).rows[0];
+  res.json({ user, token: sign(user) });
+}));
+
+// ---------- sincronización ----------
+const COLS = {
+  courses: ['id', 'teacher_id', 'name', 'grade', 'code', 'deleted'],
+  contents: ['id', 'course_id', 'subject', 'title', 'body', 'file_id', 'file_name', 'deleted'],
+  exercises: ['id', 'course_id', 'subject', 'question', 'options', 'answer', 'deleted'],
+  practices: ['id', 'course_id', 'student_id', 'subject', 'score', 'total', 'created_at'],
+};
+const OWNER = { courses: 'teacher_id', contents: 'course_id', exercises: 'course_id', practices: 'student_id' };
+
+async function allowed(u, table, r) {
+  if (u.role === 'docente') {
+    if (table === 'courses') return r.teacher_id === u.id;
+    if (table === 'contents' || table === 'exercises')
+      return (await pool.query('select 1 from courses where id=$1 and teacher_id=$2', [r.course_id, u.id])).rowCount > 0;
+  }
+  if (u.role === 'estudiante' && table === 'practices')
+    return r.student_id === u.id &&
+      (await pool.query('select 1 from enrollments where course_id=$1 and student_id=$2', [r.course_id, u.id])).rowCount > 0;
+  return false;
+}
+
+async function upsert(table, r) {
+  const cols = COLS[table];
+  const sets = cols.filter((c) => c !== 'id').map((c) => `${c}=EXCLUDED.${c}`).join(',');
+  const o = OWNER[table];
+  await pool.query(
+    `insert into ${table}(${cols.join(',')}) values(${cols.map((_, i) => '$' + (i + 1)).join(',')})
+     on conflict(id) do update set ${sets}, srv_at=now() where ${table}.${o}=EXCLUDED.${o}`,
+    cols.map((c) => r[c] ?? null));
+}
+
+app.post('/sync', auth, wrap(async (req, res) => {
+  const u = req.user;
+  const still = await pool.query('select 1 from users where id=$1', [u.id]);
+  if (!still.rowCount) return res.status(401).json({ error: 'Tu acceso ya no está activo. Pide un QR nuevo a tu docente.' });
+  const since = req.body.since || '1970-01-01T00:00:00Z';
+  const now = (await pool.query('select now() as n')).rows[0].n.toISOString();
+
+  for (const [t, rows] of Object.entries(req.body.changes || {}))
+    if (COLS[t]) for (const r of rows) if (await allowed(u, t, r)) await upsert(t, r);
+
+  const ids = u.role === 'docente'
+    ? 'select id from courses where teacher_id=$1'
+    : 'select course_id from enrollments where student_id=$1';
+  const cols = (t) => COLS[t].join(',');
+  const out = { now };
+  out.courses = (await pool.query(`select ${cols('courses')} from courses where id in (${ids}) and srv_at>$2`, [u.id, since])).rows;
+  for (const t of ['contents', 'exercises'])
+    out[t] = (await pool.query(`select ${cols(t)} from ${t} where course_id in (${ids}) and srv_at>$2`, [u.id, since])).rows;
+  out.practices = (await pool.query(
+    `select ${cols('practices')} from practices where course_id in (${ids}) ${u.role === 'estudiante' ? 'and student_id=$1' : ''} and srv_at>$2`,
+    [u.id, since])).rows;
+  out.students = u.role === 'docente'
+    ? (await pool.query(`select u.id,u.name,e.course_id,
+        (case when exists(select 1 from activations a where a.user_id=u.id and a.used_at is not null)
+                or exists(select 1 from practices p where p.student_id=u.id) then 1 else 0 end) as active
+       from enrollments e join users u on u.id=e.student_id where e.course_id in (${ids})`, [u.id])).rows
+    : [];
+  res.json(out);
+}));
+
+// ---------- archivos (PDF / imágenes) del docente ----------
+const UP = path.resolve('uploads');
+fs.mkdirSync(UP, { recursive: true });
+const UUID = /^[0-9a-f-]{36}$/i;
+
+// Dónde se guardan los archivos: Supabase Storage (producción, no se pierde al reiniciar) o disco local (desarrollo).
+const SB_URL = process.env.SUPABASE_URL, SB_KEY = process.env.SUPABASE_SERVICE_KEY;
+const SB_BUCKET = process.env.SUPABASE_BUCKET || 'archivos';
+const useSupabase = !!(SB_URL && SB_KEY);
+// Las claves nuevas (sb_secret_...) no son JWT: van solo en 'apikey'. La clave antigua (service_role, JWT) va en ambos.
+const sbHeaders = (SB_KEY || '').startsWith('sb_') ? { apikey: SB_KEY } : { Authorization: `Bearer ${SB_KEY}`, apikey: SB_KEY };
+
+async function saveFile(id, buf) {
+  if (!useSupabase) return fs.promises.writeFile(path.join(UP, id), buf);
+  const r = await fetch(`${SB_URL}/storage/v1/object/${SB_BUCKET}/${id}`, {
+    method: 'POST',
+    headers: { ...sbHeaders, 'Content-Type': 'application/octet-stream', 'x-upsert': 'true' },
+    body: buf,
+  });
+  if (!r.ok) throw new Error(`Storage ${r.status}: ${await r.text()}`);
+}
+
+async function sendStoredFile(id, res) {
+  if (!useSupabase) return res.sendFile(path.join(UP, id), { headers: { 'Content-Type': 'application/octet-stream' } });
+  const r = await fetch(`${SB_URL}/storage/v1/object/${SB_BUCKET}/${id}`, { headers: sbHeaders });
+  if (!r.ok) return res.status(404).json({ error: 'Archivo no encontrado' });
+  res.set('Content-Type', 'application/octet-stream');
+  res.send(Buffer.from(await r.arrayBuffer()));
+}
+
+app.post('/files/:id', auth, express.raw({ type: '*/*', limit: '51mb' }), wrap(async (req, res) => {
+  if (req.user.role !== 'docente') return res.status(403).json({ error: 'Solo el docente puede subir archivos' });
+  const { id } = req.params, { course_id, name } = req.query;
+  if (!UUID.test(id) || !Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).json({ error: 'Archivo inválido' });
+  const own = await pool.query('select 1 from courses where id=$1 and teacher_id=$2', [course_id, req.user.id]);
+  if (!own.rowCount) return res.status(403).json({ error: 'Curso no encontrado en el servidor. Sincroniza primero.' });
+  const prev = await pool.query('select course_id from files where id=$1', [id]);
+  if (prev.rowCount && prev.rows[0].course_id !== course_id) return res.status(403).json({ error: 'Archivo de otro curso' });
+  await saveFile(id, req.body);
+  await pool.query(
+    'insert into files(id,course_id,name,size) values($1,$2,$3,$4) on conflict(id) do update set name=excluded.name, size=excluded.size',
+    [id, course_id, String(name || 'archivo'), req.body.length]);
+  res.json({ ok: true });
+}));
+
+app.get('/files/:id', auth, wrap(async (req, res) => {
+  if (!UUID.test(req.params.id)) return res.status(400).json({ error: 'Archivo inválido' });
+  const f = (await pool.query('select course_id from files where id=$1', [req.params.id])).rows[0];
+  if (!f) return res.status(404).json({ error: 'Archivo no encontrado' });
+  const ok = await pool.query(
+    `select 1 from courses where id=$1 and teacher_id=$2
+     union select 1 from enrollments where course_id=$1 and student_id=$2`, [f.course_id, req.user.id]);
+  if (!ok.rowCount) return res.status(403).json({ error: 'Sin permiso' });
+  await sendStoredFile(req.params.id, res);
+}));
+
+// ---------- página del enlace de invitación (el que se envía por WhatsApp) ----------
+app.get('/health', (req, res) => res.json({ ok: true }));
+
+app.get('/a/:code', (req, res) => {
+  const code = req.params.code.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  const pkg = process.env.ANDROID_PACKAGE || 'bo.edu.refuerzo.refuerzo_escolar';
+  const apk = process.env.APK_URL; // enlace de descarga del APK (por ejemplo, GitHub Releases)
+  const srv = encodeURIComponent(`${req.protocol}://${req.get('host')}`); // la app aprende de aquí el servidor
+  res.type('html').send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<body style="font-family:sans-serif;text-align:center;padding:2rem;background:#f5f4f0">
+<h2>Refuerzo Escolar</h2><p>Tu código de acceso:</p>
+<h1 style="letter-spacing:.2em">${code}</h1>
+<a href="intent://activar?code=${code}&amp;server=${srv}#Intent;scheme=refuerzo;package=${pkg};end"
+   style="display:inline-block;padding:1rem 2rem;background:#0b6e5b;color:#fff;border-radius:12px;text-decoration:none;font-size:1.1rem">Entrar a mi clase</a>
+<p><a href="refuerzo://activar?code=${code}&amp;server=${srv}">¿No se abrió? Probar otra vez</a></p>
+${apk ? `<hr style="margin:1.5rem 0"><p><b>¿Aún no tienes la app?</b></p>
+<a href="${apk}" style="display:inline-block;padding:.9rem 1.6rem;background:#245c52;color:#fff;border-radius:12px;text-decoration:none">Descargar la app (Android)</a>
+<p style="font-size:.9rem">Al instalarla, acepta «instalar apps desconocidas». Luego ábrela, toca «Soy estudiante» y escribe el código de arriba (o escanea tu QR).</p>` : '<p>Si aún no tienes la app, instálala y luego escribe este código en «Soy estudiante».</p>'}
+<p style="font-size:.8rem;color:#666">La app es solo para Android.</p></body>`);
+});
+
+app.listen(process.env.PORT || 3000, () => console.log('API lista'));
