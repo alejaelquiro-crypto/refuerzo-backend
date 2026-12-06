@@ -5,7 +5,22 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+// Neon: se quita "channel_binding" (node-postgres no lo necesita) y se fuerza SSL si la URL no lo indica.
+let dbUrl = process.env.DATABASE_URL || '';
+try {
+  const u = new URL(dbUrl);
+  u.searchParams.delete('channel_binding');
+  dbUrl = u.toString();
+} catch { /* se usa tal cual */ }
+const local = /localhost|127\.0\.0\.1/.test(dbUrl);
+const pool = new pg.Pool({
+  connectionString: dbUrl,
+  max: 5,
+  idleTimeoutMillis: 10000,
+  connectionTimeoutMillis: 20000, // Neon puede tardar unos segundos en "despertar"
+  ssl: local || dbUrl.includes('sslmode=') ? undefined : { rejectUnauthorized: false },
+});
+pool.on('error', (e) => console.error('pool:', e.message)); // conexiones inactivas cerradas por Neon: no tumbar el servidor
 const SECRET = process.env.JWT_SECRET;
 if (!SECRET) throw new Error('Falta JWT_SECRET en .env');
 
@@ -32,7 +47,7 @@ const auth = (req, res, next) => {
 const wrap = (fn) => (req, res) =>
   fn(req, res).catch((e) => {
     console.error(e);
-    res.status(500).json({ error: 'Error del servidor', detail: process.env.NODE_ENV === 'production' ? undefined : e.message });
+    res.status(500).json({ error: 'Error del servidor', detail: process.env.SHOW_ERRORS === '1' || process.env.NODE_ENV !== 'production' ? e.message : undefined });
   });
 
 // ---------- autenticación ----------
@@ -260,6 +275,19 @@ app.get('/files/:id', auth, wrap(async (req, res) => {
 
 // ---------- página del enlace de invitación (el que se envía por WhatsApp) ----------
 app.get('/health', (req, res) => res.json({ ok: true }));
+
+// Diagnóstico: ¿conecta a la base de datos y existen las tablas? (no muestra claves ni la cadena de conexión)
+app.get('/health/db', async (req, res) => {
+  try {
+    const t = await pool.query("select table_name from information_schema.tables where table_schema='public'");
+    const have = t.rows.map((r) => r.table_name);
+    const need = ['users', 'courses', 'enrollments', 'contents', 'exercises', 'practices', 'activations', 'files'];
+    const missing = need.filter((n) => !have.includes(n));
+    res.json({ ok: missing.length === 0, missing, storage: useSupabase ? 'supabase' : 'disco' });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
 
 app.get('/a/:code', (req, res) => {
   const code = req.params.code.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
