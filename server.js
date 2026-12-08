@@ -10,6 +10,7 @@ let dbUrl = process.env.DATABASE_URL || '';
 try {
   const u = new URL(dbUrl);
   u.searchParams.delete('channel_binding');
+  if (u.searchParams.get('sslmode') === 'require') u.searchParams.set('sslmode', 'verify-full'); // mismo comportamiento, sin el aviso de pg
   dbUrl = u.toString();
 } catch { /* se usa tal cual */ }
 const local = /localhost|127\.0\.0\.1/.test(dbUrl);
@@ -223,8 +224,10 @@ fs.mkdirSync(UP, { recursive: true });
 const UUID = /^[0-9a-f-]{36}$/i;
 
 // Dónde se guardan los archivos: Supabase Storage (producción, no se pierde al reiniciar) o disco local (desarrollo).
-const SB_URL = process.env.SUPABASE_URL, SB_KEY = process.env.SUPABASE_SERVICE_KEY;
-const SB_BUCKET = process.env.SUPABASE_BUCKET || 'archivos';
+// Se limpia la dirección de Supabase: sin "/" al final y sin "/rest/v1" (error común al copiarla del panel).
+const SB_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '').replace(/\/(rest|storage|auth)\/v1.*$/, '');
+const SB_KEY = (process.env.SUPABASE_SERVICE_KEY || '').trim();
+const SB_BUCKET = (process.env.SUPABASE_BUCKET || 'archivos').trim();
 const useSupabase = !!(SB_URL && SB_KEY);
 // Las claves nuevas (sb_secret_...) no son JWT: van solo en 'apikey'. La clave antigua (service_role, JWT) va en ambos.
 const sbHeaders = (SB_KEY || '').startsWith('sb_') ? { apikey: SB_KEY } : { Authorization: `Bearer ${SB_KEY}`, apikey: SB_KEY };
@@ -283,27 +286,56 @@ app.get('/health/db', async (req, res) => {
     const have = t.rows.map((r) => r.table_name);
     const need = ['users', 'courses', 'enrollments', 'contents', 'exercises', 'practices', 'activations', 'files'];
     const missing = need.filter((n) => !have.includes(n));
-    res.json({ ok: missing.length === 0, missing, storage: useSupabase ? 'supabase' : 'disco' });
+    let bucket = 'no configurado';
+    if (useSupabase) {
+      try {
+        const r = await fetch(`${SB_URL}/storage/v1/bucket/${SB_BUCKET}`, { headers: sbHeaders });
+        bucket = r.ok ? 'ok' : `error ${r.status}: ${(await r.text()).slice(0, 160)}`;
+      } catch (e) {
+        bucket = `error: ${e.message}`;
+      }
+    }
+    res.json({ ok: missing.length === 0 && (!useSupabase || bucket === 'ok'), missing, storage: useSupabase ? 'supabase' : 'disco', bucket });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
 });
 
+const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+
+// Redirige a la descarga del APK (la dirección real vive en la variable APK_URL)
+app.get('/apk', (req, res) => {
+  if (!process.env.APK_URL) return res.status(404).type('text').send('La descarga de la app aún no está configurada.');
+  res.redirect(process.env.APK_URL);
+});
+
 app.get('/a/:code', (req, res) => {
   const code = req.params.code.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
   const pkg = process.env.ANDROID_PACKAGE || 'bo.edu.refuerzo.refuerzo_escolar';
-  const apk = process.env.APK_URL; // enlace de descarga del APK (por ejemplo, GitHub Releases)
-  const srv = encodeURIComponent(`${req.protocol}://${req.get('host')}`); // la app aprende de aquí el servidor
+  const apk = process.env.APK_URL;
+  const origin = `${req.protocol}://${req.get('host')}`;
+  const srv = encodeURIComponent(origin); // la app aprende de aquí el servidor
+  // Si la app no está instalada, el navegador vuelve a esta página (y NO va a Google Play, donde la app no existe).
+  const back = encodeURIComponent(`${origin}/a/${code}?sin_app=1`);
+  const intent = `intent://activar?code=${code}&amp;server=${srv}#Intent;scheme=refuerzo;package=${esc(pkg)};S.browser_fallback_url=${back};end`;
+  const sinApp = req.query.sin_app === '1';
+  const btn = 'display:block;margin:.8rem auto;padding:1rem 1.4rem;border:0;border-radius:12px;color:#fff;text-decoration:none;font-size:1.05rem;font-family:inherit';
   res.type('html').send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<body style="font-family:sans-serif;text-align:center;padding:2rem;background:#f5f4f0">
-<h2>Refuerzo Escolar</h2><p>Tu código de acceso:</p>
-<h1 style="letter-spacing:.2em">${code}</h1>
-<a href="intent://activar?code=${code}&amp;server=${srv}#Intent;scheme=refuerzo;package=${pkg};end"
-   style="display:inline-block;padding:1rem 2rem;background:#0b6e5b;color:#fff;border-radius:12px;text-decoration:none;font-size:1.1rem">Entrar a mi clase</a>
-<p><a href="refuerzo://activar?code=${code}&amp;server=${srv}">¿No se abrió? Probar otra vez</a></p>
-${apk ? `<hr style="margin:1.5rem 0"><p><b>¿Aún no tienes la app?</b></p>
-<a href="${apk}" style="display:inline-block;padding:.9rem 1.6rem;background:#245c52;color:#fff;border-radius:12px;text-decoration:none">Descargar la app (Android)</a>
-<p style="font-size:.9rem">Al instalarla, acepta «instalar apps desconocidas». Luego ábrela, toca «Soy estudiante» y escribe el código de arriba (o escanea tu QR).</p>` : '<p>Si aún no tienes la app, instálala y luego escribe este código en «Soy estudiante».</p>'}
+<body style="font-family:sans-serif;text-align:center;padding:1.5rem;background:#f5f4f0;max-width:480px;margin:auto">
+<h2>Refuerzo Escolar</h2>
+${sinApp ? '<div style="background:#fff1d6;border-radius:12px;padding:.8rem;margin-bottom:1rem">Parece que aún no tienes la app instalada. Descárgala aquí abajo, instálala y luego escribe tu código.</div>' : ''}
+<p>Tu código de acceso:</p>
+<h1 style="letter-spacing:.12em;font-size:1.7rem;word-break:break-all">${code}</h1>
+<button onclick="navigator.clipboard.writeText('${code}').then(()=>{this.textContent='¡Código copiado!'})" style="${btn};background:#6c5ce7;width:100%">Copiar código</button>
+<a href="${intent}" style="${btn};background:#0b6e5b">Entrar a mi clase</a>
+<p style="font-size:.9rem">Este botón abre la app si ya la tienes instalada. <a href="refuerzo://activar?code=${code}&amp;server=${srv}">Probar otra vez</a></p>
+<hr style="margin:1.5rem 0">
+<p><b>¿Aún no tienes la app?</b></p>
+${apk
+  ? `<a href="/apk" style="${btn};background:#245c52">Descargar la app (Android)</a>
+<p style="font-size:.85rem">Si no empieza, mira la barra de notificaciones de tu celular o copia este enlace en tu navegador:<br><span style="word-break:break-all">${esc(apk)}</span></p>
+<p style="font-size:.9rem">Al instalarla, acepta «instalar apps desconocidas». Luego ábrela, toca «Soy estudiante» → «Escribir el código a mano», pega el código y entra.</p>`
+  : '<p>La descarga de la app aún no está disponible. Pídele el archivo a tu docente.</p>'}
 <p style="font-size:.8rem;color:#666">La app es solo para Android.</p></body>`);
 });
 
