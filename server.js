@@ -160,16 +160,17 @@ app.post('/auth/activate', wrap(async (req, res) => {
 // ---------- sincronización ----------
 const COLS = {
   courses: ['id', 'teacher_id', 'name', 'grade', 'code', 'deleted'],
+  quizzes: ['id', 'course_id', 'subject', 'title', 'level', 'deleted'],
   contents: ['id', 'course_id', 'subject', 'title', 'body', 'file_id', 'file_name', 'deleted'],
-  exercises: ['id', 'course_id', 'subject', 'question', 'options', 'answer', 'deleted'],
-  practices: ['id', 'course_id', 'student_id', 'subject', 'score', 'total', 'created_at'],
+  exercises: ['id', 'course_id', 'quiz_id', 'subject', 'kind', 'question', 'options', 'answer', 'answer_text', 'hint', 'pos', 'deleted'],
+  practices: ['id', 'course_id', 'student_id', 'quiz_id', 'subject', 'score', 'total', 'created_at'],
 };
-const OWNER = { courses: 'teacher_id', contents: 'course_id', exercises: 'course_id', practices: 'student_id' };
+const OWNER = { courses: 'teacher_id', quizzes: 'course_id', contents: 'course_id', exercises: 'course_id', practices: 'student_id' };
 
 async function allowed(u, table, r) {
   if (u.role === 'docente') {
     if (table === 'courses') return r.teacher_id === u.id;
-    if (table === 'contents' || table === 'exercises')
+    if (table === 'contents' || table === 'exercises' || table === 'quizzes')
       return (await pool.query('select 1 from courses where id=$1 and teacher_id=$2', [r.course_id, u.id])).rowCount > 0;
   }
   if (u.role === 'estudiante' && table === 'practices')
@@ -204,7 +205,7 @@ app.post('/sync', auth, wrap(async (req, res) => {
   const cols = (t) => COLS[t].join(',');
   const out = { now };
   out.courses = (await pool.query(`select ${cols('courses')} from courses where id in (${ids}) and srv_at>$2`, [u.id, since])).rows;
-  for (const t of ['contents', 'exercises'])
+  for (const t of ['quizzes', 'contents', 'exercises'])
     out[t] = (await pool.query(`select ${cols(t)} from ${t} where course_id in (${ids}) and srv_at>$2`, [u.id, since])).rows;
   out.practices = (await pool.query(
     `select ${cols('practices')} from practices where course_id in (${ids}) ${u.role === 'estudiante' ? 'and student_id=$1' : ''} and srv_at>$2`,
@@ -295,24 +296,36 @@ app.get('/health/db', async (req, res) => {
         bucket = `error: ${e.message}`;
       }
     }
-    res.json({ ok: missing.length === 0 && (!useSupabase || bucket === 'ok'), missing, storage: useSupabase ? 'supabase' : 'disco', bucket });
+    let apkStatus = process.env.APK_URL ? 'inválido: debe empezar con https://' : 'no configurado';
+    if (APK_URL) {
+      try {
+        const r = await fetch(APK_URL, { method: 'HEAD' });
+        apkStatus = r.ok ? 'ok' : `error ${r.status}`;
+      } catch (e) {
+        apkStatus = `error: ${e.message}`;
+      }
+    }
+    res.json({ ok: missing.length === 0 && (!useSupabase || bucket === 'ok'), missing, storage: useSupabase ? 'supabase' : 'disco', bucket, apk: apkStatus });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
 });
 
+// Solo se acepta como enlace de descarga una dirección que empiece con http(s)://
+const APK_URL = /^https?:\/\//i.test((process.env.APK_URL || '').trim()) ? process.env.APK_URL.trim() : null;
+
 const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
 // Redirige a la descarga del APK (la dirección real vive en la variable APK_URL)
 app.get('/apk', (req, res) => {
-  if (!process.env.APK_URL) return res.status(404).type('text').send('La descarga de la app aún no está configurada.');
-  res.redirect(process.env.APK_URL);
+  if (!APK_URL) return res.status(404).type('text').send('La descarga de la app aún no está configurada.');
+  res.redirect(APK_URL);
 });
 
 app.get('/a/:code', (req, res) => {
   const code = req.params.code.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
   const pkg = process.env.ANDROID_PACKAGE || 'bo.edu.refuerzo.refuerzo_escolar';
-  const apk = process.env.APK_URL;
+  const apk = APK_URL;
   const origin = `${req.protocol}://${req.get('host')}`;
   const srv = encodeURIComponent(origin); // la app aprende de aquí el servidor
   // Si la app no está instalada, el navegador vuelve a esta página (y NO va a Google Play, donde la app no existe).
